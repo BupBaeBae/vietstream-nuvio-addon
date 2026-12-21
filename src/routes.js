@@ -3,9 +3,46 @@
 
 const express = require('express');
 const { getAllBreakerStatuses } = require('./circuit-breaker');
+const { CONFIG } = require('./config');
 const hlsProxy = require('./hls-proxy');
 
-// Nạp manifest an toàn (phòng trường hợp ./manifest export hàm buildManifest hoặc object)
+// Import toàn bộ 8 provider trong src/providers/
+const { KKphimProvider } = require('./providers/kkphim');
+const { K20Provider } = require('./providers/k20');
+const { NguoncProvider } = require('./providers/nguonc');
+const { OphimProvider } = require('./providers/ophim');
+const { Phim4kProvider } = require('./providers/phim4k');
+const { TophimProvider } = require('./providers/tophim');
+const { VnstreamProvider } = require('./providers/vnstream');
+const { Xem20Provider } = require('./providers/xem20');
+
+const PROVIDER_CLASSES = {
+  kkphim: KKphimProvider,
+  k20: K20Provider,
+  nguonc: NguoncProvider,
+  ophim: OphimProvider,
+  phim4k: Phim4kProvider,
+  tophim: TophimProvider,
+  vnstream: VnstreamProvider,
+  xem20: Xem20Provider,
+};
+
+function loadProviders() {
+  const cfgs = CONFIG.providers || {};
+  const list = [];
+
+  for (const [id, Cls] of Object.entries(PROVIDER_CLASSES)) {
+    const cfg = cfgs[id];
+    if (!cfg || cfg.enabled === false) continue;
+    try {
+      list.push(new Cls({ id, ...cfg }));
+    } catch (err) {
+      console.error(`[routes] Failed to init provider "${id}":`, err.message);
+    }
+  }
+  return list;
+}
+
 let manifest = {};
 try {
   const manifestMod = require('./manifest');
@@ -17,9 +54,6 @@ try {
   console.error('[routes] Failed to load manifest:', err.message);
 }
 
-/**
- * Helper gắn Vercel Edge Cache header
- */
 function setEdgeCache(res, sMaxAge = 300, staleWhileRevalidate = 600) {
   res.setHeader(
     'Cache-Control',
@@ -27,9 +61,6 @@ function setEdgeCache(res, sMaxAge = 300, staleWhileRevalidate = 600) {
   );
 }
 
-/**
- * Khởi tạo router với danh sách providers, manifest và hlsProxy
- */
 function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: proxy = null }) {
   const router = express.Router();
 
@@ -39,6 +70,7 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
     res.json({
       name: manifestData.name || 'VietStream',
       status: 'ok',
+      providersCount: providers.length,
       manifest: '/manifest.json',
       health: '/health/providers',
     });
@@ -56,11 +88,11 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
 
   // 2. Stremio / Nuvio Manifest
   router.get('/manifest.json', (req, res) => {
-    setEdgeCache(res, 3600, 86400); // Cache 1 giờ
+    setEdgeCache(res, 3600, 86400);
     res.json(manifestData);
   });
 
-  // 3. Catalog (hỗ trợ cả /catalog/:type/:id.json và /catalog/:type/:id/:extra.json)
+  // 3. Catalog
   const handleCatalog = async (req, res) => {
     const { type, id, extra = '' } = req.params;
     const extraParams = Object.fromEntries(new URLSearchParams(extra));
@@ -82,7 +114,7 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
       }
     }
 
-    setEdgeCache(res, 300, 600); // Cache 5 phút trên Vercel Edge
+    setEdgeCache(res, 300, 600);
     res.json({ metas });
   };
 
@@ -102,7 +134,7 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
     const slug = id.slice(provider.prefix.length);
     const meta = await provider.execute('detail', () => provider.detail(slug, type));
 
-    setEdgeCache(res, 600, 1800); // Cache 10 phút
+    setEdgeCache(res, 600, 1800);
     res.json({ meta: meta || null });
   });
 
@@ -110,7 +142,6 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
   router.get('/stream/:type/:id.json', async (req, res) => {
     const { type, id } = req.params;
 
-    // Trường hợp gọi trực tiếp theo prefix nguồn (VD: kk_slug, nc_slug...)
     const matchedProvider = providers.find((p) => id.startsWith(p.prefix));
     if (matchedProvider) {
       const raw = id.slice(matchedProvider.prefix.length);
@@ -122,7 +153,6 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
       return res.json({ streams: Array.isArray(data) ? data : [] });
     }
 
-    // Trường hợp gọi theo IMDb ID (tt...) -> gọi song song tất cả provider
     const [imdbId, season, episode] = id.split(':');
     const results = await Promise.allSettled(
       providers.map((p) =>
@@ -141,7 +171,7 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
       }
     }
 
-    setEdgeCache(res, 120, 300); // Cache 2 phút để giảm tải Vercel serverless
+    setEdgeCache(res, 120, 300);
     res.json({ streams });
   });
 
@@ -156,9 +186,9 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
   return router;
 }
 
-// Export trực tiếp Express Router để app.use(routes) trong server.js hoạt động ngay
+const activeProviders = loadProviders();
 const router = createRouter({
-  providers: [],
+  providers: activeProviders,
   manifest,
   hlsProxy,
 });
