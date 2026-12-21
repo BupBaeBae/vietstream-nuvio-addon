@@ -46,12 +46,38 @@ function loadProviders() {
 let manifest = {};
 try {
   const manifestMod = require('./manifest');
-  manifest =
-    typeof manifestMod === 'function'
-      ? manifestMod()
-      : manifestMod.manifest || manifestMod;
+  if (typeof manifestMod === 'function') {
+    manifest = manifestMod();
+  } else if (typeof manifestMod.buildManifest === 'function') {
+    manifest = manifestMod.buildManifest();
+  } else if (manifestMod.manifest && manifestMod.manifest.id) {
+    manifest = manifestMod.manifest;
+  } else if (manifestMod.id) {
+    manifest = manifestMod;
+  } else {
+    manifest = {
+      ...CONFIG.manifest,
+      resources: ['catalog', 'meta', 'stream'],
+      types: ['movie', 'series'],
+      idPrefixes: ['tt', 'kk_', 'k20_', 'nc_', 'op_', 'p4k_', 'tp_', 'vn_', 'x20_'],
+      catalogs: [
+        { type: 'movie', id: 'kkphim-phim-le', name: 'Phim lẻ (Việt)', extra: [{ name: 'search' }, { name: 'skip' }] },
+        { type: 'series', id: 'kkphim-phim-bo', name: 'Phim bộ (Việt)', extra: [{ name: 'search' }, { name: 'skip' }] },
+      ],
+    };
+  }
 } catch (err) {
   console.error('[routes] Failed to load manifest:', err.message);
+  manifest = {
+    ...CONFIG.manifest,
+    resources: ['catalog', 'meta', 'stream'],
+    types: ['movie', 'series'],
+    idPrefixes: ['tt', 'kk_', 'k20_', 'nc_', 'op_', 'p4k_', 'tp_', 'vn_', 'x20_'],
+    catalogs: [
+      { type: 'movie', id: 'kkphim-phim-le', name: 'Phim lẻ (Việt)', extra: [{ name: 'search' }, { name: 'skip' }] },
+      { type: 'series', id: 'kkphim-phim-bo', name: 'Phim bộ (Việt)', extra: [{ name: 'search' }, { name: 'skip' }] },
+    ],
+  };
 }
 
 function setEdgeCache(res, sMaxAge = 300, staleWhileRevalidate = 600) {
