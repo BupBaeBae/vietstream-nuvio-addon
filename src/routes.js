@@ -3,7 +3,7 @@
 
 const express = require('express');
 const { getAllBreakerStatuses } = require('./circuit-breaker');
-const { CONFIG } = require('./config');
+const { CONFIG, PROVIDERS } = require('./config');
 const hlsProxy = require('./hls-proxy');
 
 // Import toàn bộ 8 provider trong src/providers/
@@ -28,7 +28,7 @@ const PROVIDER_CLASSES = {
 };
 
 function loadProviders() {
-  const cfgs = CONFIG.providers || {};
+  const cfgs = PROVIDERS || {};
   const list = [];
 
   for (const [id, Cls] of Object.entries(PROVIDER_CLASSES)) {
