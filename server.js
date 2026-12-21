@@ -10,14 +10,19 @@ app.disable('x-powered-by');
 app.use(cors({ origin: true }));
 app.use(routes);
 
-// bắt lỗi rẻ nhánh
+// Bắt lỗi rẽ nhánh
 app.use((err, req, res, next) => {
   console.error('[server]', err.message);
   if (!res.headersSent) res.status(500).json({ err: 'internal error' });
 });
 
-app.listen(CONFIG.port, () => {
-  console.log(`\n🎬 VietStream addon đang chạy.`);
-  console.log(`   Manifest (dán vào Nuvio/Stremio): http://localhost:${CONFIG.port}/manifest.json`);
-  console.log(`   Trang chủ: http://localhost:${CONFIG.port}/\n`);
-});
+// Chỉ chạy app.listen() khi chạy local, không chạy trong Vercel Serverless
+if (require.main === module) {
+  app.listen(CONFIG.port, () => {
+    console.log(`\n🎬 VietStream addon đang chạy.`);
+    console.log(`   Manifest (dán vào Nuvio/Stremio): http://localhost:${CONFIG.port}/manifest.json`);
+    console.log(`   Trang chủ: http://localhost:${CONFIG.port}/\n`);
+  });
+}
+
+module.exports = app;

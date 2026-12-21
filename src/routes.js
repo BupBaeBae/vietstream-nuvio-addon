@@ -1,6 +1,21 @@
 // src/routes.js
+'use strict';
+
 const express = require('express');
 const { getAllBreakerStatuses } = require('./circuit-breaker');
+const hlsProxy = require('./hls-proxy');
+
+// Nạp manifest an toàn (phòng trường hợp ./manifest export hàm buildManifest hoặc object)
+let manifest = {};
+try {
+  const manifestMod = require('./manifest');
+  manifest =
+    typeof manifestMod === 'function'
+      ? manifestMod()
+      : manifestMod.manifest || manifestMod;
+} catch (err) {
+  console.error('[routes] Failed to load manifest:', err.message);
+}
 
 /**
  * Helper gắn Vercel Edge Cache header
@@ -13,10 +28,21 @@ function setEdgeCache(res, sMaxAge = 300, staleWhileRevalidate = 600) {
 }
 
 /**
- * Khởi tạo router với danh sách providers và manifest từ server.js
+ * Khởi tạo router với danh sách providers, manifest và hlsProxy
  */
-function createRouter({ providers = [], manifest = {}, hlsProxy = null }) {
+function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: proxy = null }) {
   const router = express.Router();
+
+  // 0. Trang chủ / trạng thái nhanh
+  router.get('/', (req, res) => {
+    setEdgeCache(res, 60, 120);
+    res.json({
+      name: manifestData.name || 'VietStream',
+      status: 'ok',
+      manifest: '/manifest.json',
+      health: '/health/providers',
+    });
+  });
 
   // 1. Health check cho developer (không cache để xem trạng thái real-time)
   router.get('/health/providers', (req, res) => {
@@ -31,7 +57,7 @@ function createRouter({ providers = [], manifest = {}, hlsProxy = null }) {
   // 2. Stremio / Nuvio Manifest
   router.get('/manifest.json', (req, res) => {
     setEdgeCache(res, 3600, 86400); // Cache 1 giờ
-    res.json(manifest);
+    res.json(manifestData);
   });
 
   // 3. Catalog (hỗ trợ cả /catalog/:type/:id.json và /catalog/:type/:id/:extra.json)
@@ -119,15 +145,23 @@ function createRouter({ providers = [], manifest = {}, hlsProxy = null }) {
     res.json({ streams });
   });
 
-  // 6. HLS Proxy routes (nếu server.js truyền module hls-proxy vào)
-  if (hlsProxy && typeof hlsProxy.handleManifest === 'function') {
-    router.get('/hls/manifest.m3u8', hlsProxy.handleManifest);
+  // 6. HLS Proxy routes
+  if (proxy && typeof proxy.handleManifest === 'function') {
+    router.get('/hls/manifest.m3u8', proxy.handleManifest);
   }
-  if (hlsProxy && typeof hlsProxy.handleSegment === 'function') {
-    router.get('/hls/seg', hlsProxy.handleSegment);
+  if (proxy && typeof proxy.handleSegment === 'function') {
+    router.get('/hls/seg', proxy.handleSegment);
   }
 
   return router;
 }
 
-module.exports = { createRouter };
+// Export trực tiếp Express Router để app.use(routes) trong server.js hoạt động ngay
+const router = createRouter({
+  providers: [],
+  manifest,
+  hlsProxy,
+});
+
+router.createRouter = createRouter;
+module.exports = router;
