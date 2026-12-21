@@ -4,6 +4,7 @@
 const express = require('express');
 const { getAllBreakerStatuses } = require('./circuit-breaker');
 const { CONFIG, PROVIDERS } = require('./config');
+const { getJson, cached } = require('./utils');
 const hlsProxy = require('./hls-proxy');
 
 // Import toàn bộ 8 provider trong src/providers/
@@ -41,6 +42,55 @@ function loadProviders() {
     }
   }
   return list;
+}
+
+// Tra tên phim + năm từ IMDb ID qua Cinemeta
+async function lookupCinemeta(imdbId, type) {
+  return cached(`cinemeta:${type}:${imdbId}`, 6 * 60 * 60 * 1000, async () => {
+    const url = `${CONFIG.cinemetaUrl}/meta/${type}/${encodeURIComponent(imdbId)}.json`;
+    const data = await getJson(url, { timeout: 5000 });
+    const m = data && data.meta;
+    if (!m) return null;
+    const yearMatch = String(m.releaseInfo || m.year || '').match(/\b(19|20)\d{2}\b/);
+    return {
+      title: m.name || '',
+      year: yearMatch ? parseInt(yearMatch[0], 10) : null,
+      imdbId,
+    };
+  });
+}
+
+// Tìm stream cho 1 provider từ thông tin phim (title, year, imdbId)
+async function resolveProviderStreams(p, info, type, season, episode) {
+  if (typeof p.resolveStream === 'function') {
+    return p.resolveStream({
+      title: info.title,
+      year: info.year,
+      type,
+      season,
+      episode,
+    });
+  }
+
+  // Fallback cho các provider chỉ có search() + matchCandidates() + streamsFromSlug()
+  const hits = await p.search(info.title);
+  if (!Array.isArray(hits) || !hits.length) return [];
+
+  // Ưu tiên item khớp chính xác IMDb ID nếu có
+  const imdbHit = hits.find((h) => h.imdbId && h.imdbId === info.imdbId);
+  const candidates = imdbHit
+    ? [imdbHit]
+    : p.matchCandidates(hits, { title: info.title, year: info.year });
+
+  const chosen = candidates.slice(0, 2);
+  if (!chosen.length) return [];
+
+  const streams = [];
+  for (const item of chosen) {
+    const s = await p.streamsFromSlug(item.slug, type, season, episode);
+    if (Array.isArray(s) && s.length) streams.push(...s);
+  }
+  return streams;
 }
 
 let manifest = {};
@@ -168,6 +218,7 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
   router.get('/stream/:type/:id.json', async (req, res) => {
     const { type, id } = req.params;
 
+    // Trường hợp gọi trực tiếp theo prefix nguồn (VD: kk_slug, p4k_slug...)
     const matchedProvider = providers.find((p) => id.startsWith(p.prefix));
     if (matchedProvider) {
       const raw = id.slice(matchedProvider.prefix.length);
@@ -179,13 +230,21 @@ function createRouter({ providers = [], manifest: manifestData = {}, hlsProxy: p
       return res.json({ streams: Array.isArray(data) ? data : [] });
     }
 
+    // Trường hợp gọi theo IMDb ID (tt...) -> tra tên phim qua Cinemeta rồi mới gọi song song các nguồn
     const [imdbId, season, episode] = id.split(':');
+    const sNum = Number(season) || 1;
+    const eNum = Number(episode) || 1;
+
+    const info = await lookupCinemeta(imdbId, type);
+    if (!info || !info.title) {
+      setEdgeCache(res, 60, 120);
+      return res.json({ streams: [] });
+    }
+
     const results = await Promise.allSettled(
       providers.map((p) =>
-        p.execute('streamsByImdb', () =>
-          typeof p.streamsByImdb === 'function'
-            ? p.streamsByImdb(imdbId, type, Number(season) || 1, Number(episode) || 1)
-            : p.streamsFromSlug(imdbId, type, Number(season) || 1, Number(episode) || 1)
+        p.execute('resolveStream', () =>
+          resolveProviderStreams(p, info, type, sNum, eNum)
         )
       )
     );
