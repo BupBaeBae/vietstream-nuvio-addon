@@ -1,125 +1,133 @@
-'use strict';
-
-const express = require('express');
+// src/hls-proxy.js
 const { Readable } = require('node:stream');
-const { CONFIG } = require('./config');
 
-// HLS proxy gọn nhẹ: bọc m3u8 + segment, gắn thêm User-Agent / Referer / Origin
-// cho những nguồn chặn referer (VD link StreamC của NguonC).
-//   /hls/manifest.m3u8?url=<b64>&ref=<b64>&origin=<b64>
-//   /hls/seg?url=<b64>&ref=<b64>&origin=<b64>
+const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
-const router = express.Router();
-
-function b64e(s) {
-  return Buffer.from(String(s == null ? '' : s)).toString('base64url');
-}
-
-function b64d(s) {
+function isValidHttpUrl(value) {
   try {
-    return Buffer.from(String(s || ''), 'base64url').toString('utf8');
+    const u = new URL(value);
+    return u.protocol === 'http:' || u.protocol === 'https:';
   } catch {
-    return '';
+    return false;
   }
 }
 
-function getBaseUrl(req) {
-  if (process.env.PROXY_URL) return process.env.PROXY_URL.replace(/\/+$/, '');
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-  const host = req.headers['x-forwarded-host'] || req.get('host') || `localhost:${CONFIG.port}`;
-  return `${proto}://${host}`;
-}
-
-function upstreamHeaders(ref, origin, range) {
-  const h = { 'User-Agent': CONFIG.userAgent, Accept: '*/*' };
-  if (ref) h.Referer = ref;
-  if (origin) h.Origin = origin;
-  if (range) h.Range = range;
-  return h;
-}
-
-function proxify(base, target, ref, origin, isManifest) {
-  return `${base}/hls/${isManifest ? 'manifest.m3u8' : 'seg'}?url=${b64e(target)}&ref=${b64e(ref)}&origin=${b64e(origin)}`;
-}
-
-function resolveUrl(base, u) {
-  try {
-    return new URL(u, base).href;
-  } catch {
-    return null;
+function buildUpstreamHeaders(ref) {
+  const headers = { 'User-Agent': DEFAULT_UA };
+  if (ref && isValidHttpUrl(ref)) {
+    headers.Referer = ref;
+    try {
+      headers.Origin = new URL(ref).origin;
+    } catch {
+      // ignore invalid origin
+    }
   }
+  return headers;
 }
 
-// Chỉnh sửa playlist: mọi URI con (segment/key/variant) đều trỏ về proxy
-function rewriteM3u8(text, targetUrl, ref, origin, base) {
-  return text
-    .split('\n')
+/**
+ * Viết lại các đường dẫn segment/playlist con bên trong file .m3u8
+ * để trỏ về /hls/manifest.m3u8 hoặc /hls/seg
+ */
+function rewritePlaylist(playlistText, baseUrl, ref, proxyOrigin) {
+  const lines = playlistText.split(/\r?\n/);
+  const encodedRef = ref ? `&ref=${encodeURIComponent(ref)}` : '';
+
+  return lines
     .map((line) => {
-      const t = line.trim();
-      if (!t) return line;
-      if (t.startsWith('#')) {
-        return line.replace(/URI="([^"]+)"/g, (m, uri) => {
-          const abs = resolveUrl(targetUrl, uri);
-          return abs ? `URI="${proxify(base, abs, ref, origin, /\.m3u8(\?|$)/i.test(uri))}"` : m;
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+
+      // Xử lý thẻ URI="..." (VD: #EXT-X-KEY, #EXT-X-MAP)
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (_, rawUri) => {
+          const abs = new URL(rawUri, baseUrl).toString();
+          return `URI="${proxyOrigin}/hls/seg?url=${encodeURIComponent(abs)}${encodedRef}"`;
         });
       }
-      const abs = resolveUrl(targetUrl, t);
-      if (!abs) return line;
-      return proxify(base, abs, ref, origin, /\.m3u8(\?|$)/i.test(t));
+
+      const absUrl = new URL(trimmed, baseUrl).toString();
+      const isPlaylist = /\.m3u8(\?|$)/i.test(absUrl);
+      const endpoint = isPlaylist ? '/hls/manifest.m3u8' : '/hls/seg';
+      return `${proxyOrigin}${endpoint}?url=${encodeURIComponent(absUrl)}${encodedRef}`;
     })
     .join('\n');
 }
 
-router.get('/hls/manifest.m3u8', async (req, res) => {
-  const base = getBaseUrl(req);
-  const target = b64d(req.query.url);
-  const ref = b64d(req.query.ref);
-  const origin = b64d(req.query.origin);
-  if (!/^https?:/i.test(target)) return res.status(400).send('bad url');
-  try {
-    const up = await fetch(target, { headers: upstreamHeaders(ref, origin, req.headers.range), redirect: 'follow' });
-    const ct = up.headers.get('content-type') || '';
-    const text = await up.text();
-    if (!text.trim().startsWith('#EXTM3U')) {
-      // upstream trả về thứ không phải playlist -> trả nguyên bản
-      res.status(up.status);
-      if (ct) res.set('Content-Type', ct);
-      return res.send(text);
-    }
-    res.set('Content-Type', 'application/vnd.apple.mpegurl');
-    res.set('Cache-Control', 'no-cache');
-    res.send(rewriteM3u8(text, up.url || target, ref, origin, base));
-  } catch {
-    res.status(502).send('upstream error');
+async function handleManifest(req, res) {
+  const { url, ref = '' } = req.query;
+  if (!url || !isValidHttpUrl(url)) {
+    return res.status(400).json({ error: 'Invalid or missing url parameter' });
   }
-});
 
-router.get('/hls/seg', async (req, res) => {
-  const base = getBaseUrl(req);
-  const target = b64d(req.query.url);
-  const ref = b64d(req.query.ref);
-  const origin = b64d(req.query.origin);
-  if (!/^https?:/i.test(target)) return res.status(400).send('bad url');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
   try {
-    const up = await fetch(target, { headers: upstreamHeaders(ref, origin, req.headers.range), redirect: 'follow' });
-    const ct = up.headers.get('content-type') || '';
-    if (/mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target)) {
-      // playlist biến thể lọt vào seg -> rewrite luôn
-      const text = await up.text();
-      res.set('Content-Type', 'application/vnd.apple.mpegurl');
-      return res.send(rewriteM3u8(text, up.url || target, ref, origin, base));
-    }
-    res.status(up.status);
-    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
-      const v = up.headers.get(h);
-      if (v) res.set(h, v);
-    }
-    res.set('Cache-Control', 'no-cache');
-    if (!up.body) return res.end();
-    Readable.fromWeb(up.body).pipe(res);
-  } catch {
-    res.status(502).end('upstream error');
-  }
-});
+    const upstream = await fetch(url, {
+      headers: buildUpstreamHeaders(ref),
+      signal: controller.signal,
+    });
 
-module.exports = { router, getBaseUrl, b64e, b64d };
+    if (!upstream.ok) {
+      return res.status(upstream.status).send(`Upstream error: ${upstream.status}`);
+    }
+
+    const text = await upstream.text();
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const proxyOrigin = `${protocol}://${req.get('host')}`;
+    const rewritten = rewritePlaylist(text, url, ref, proxyOrigin);
+
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=60');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    return res.send(rewritten);
+  } catch (err) {
+    return res.status(502).json({ error: err?.message || 'Proxy manifest failed' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleSegment(req, res) {
+  const { url, ref = '' } = req.query;
+  if (!url || !isValidHttpUrl(url)) {
+    return res.status(400).json({ error: 'Invalid or missing url parameter' });
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const upstream = await fetch(url, {
+      headers: buildUpstreamHeaders(ref),
+      signal: controller.signal,
+    });
+
+    if (!upstream.ok) {
+      return res.status(upstream.status).send(`Upstream error: ${upstream.status}`);
+    }
+
+    const contentType = upstream.headers.get('content-type') || 'video/MP2T';
+    res.setHeader('Content-Type', contentType);
+    // Segment video hầu như không đổi -> cache lâu hơn trên Edge để giảm tải
+    res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+
+    if (upstream.body) {
+      Readable.fromWeb(upstream.body).pipe(res);
+    } else {
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.end(buf);
+    }
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(502).json({ error: err?.message || 'Proxy segment failed' });
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+module.exports = { handleManifest, handleSegment, rewritePlaylist };
